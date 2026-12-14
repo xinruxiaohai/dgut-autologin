@@ -41,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from ctypes import wintypes
+from html import unescape as _unescape
 from http.cookiejar import CookieJar
 from logging.handlers import RotatingFileHandler
 
@@ -288,6 +289,94 @@ def check_online(timeout=6):
     return False, None, "全部探测失败：%s" % last_err
 
 
+# 网关拦截页里可能出现的跳转写法，按优先级排列
+_REDIRECT_PATTERNS = [
+    r'<meta[^>]+http-equiv\s*=\s*["\']?refresh["\']?[^>]*content\s*=\s*["\']?[^"\'>]*url\s*=\s*([^"\'>\s]+)',
+    r'(?:window\.|top\.|parent\.)?location\s*(?:\.href)?\s*=\s*["\']([^"\']+)["\']',
+    r'location\.(?:replace|assign)\s*\(\s*["\']([^"\']+)["\']',
+    r'<frame[^>]+src\s*=\s*["\']([^"\']+)["\']',
+    r'<iframe[^>]+src\s*=\s*["\']([^"\']+)["\']',
+]
+
+_ABS_PORTAL_PATTERNS = [
+    r'(https?://[^\s"\'<>]+?/eportal/[^\s"\'<>]*)',
+    r'(https?://[^\s"\'<>]*?wlanuserip=[^\s"\'<>]*)',
+]
+
+PROBE_HOSTS = {urllib.parse.urlsplit(u).netloc for u in PROBES}
+
+
+def _is_probe_url(url):
+    try:
+        return urllib.parse.urlsplit(url).netloc in PROBE_HOSTS
+    except Exception:
+        return False
+
+
+def extract_redirect(body, base_url):
+    """从网关拦截页里挖出真正的门户地址"""
+    for pat in _REDIRECT_PATTERNS:
+        m = re.search(pat, body, re.I | re.S)
+        if m:
+            target = _unescape(m.group(1).strip().strip('"').strip("'"))
+            if target:
+                return urllib.parse.urljoin(base_url, target)
+    for pat in _ABS_PORTAL_PATTERNS:
+        m = re.search(pat, body, re.I)
+        if m:
+            return _unescape(m.group(1))
+    return None
+
+
+def resolve_portal(probe_url, timeout=8):
+    """
+    有些网关不用 302，而是直接在探测地址上返回一个跳转存根
+    （JS / meta refresh / frameset）。这里把真正的认证页地址解析出来。
+    """
+    body, code = "", 0
+    try:
+        resp = http_get(probe_url, timeout=timeout, follow=False)
+        code = resp.status
+        body = _decode(resp.read())
+    except urllib.error.HTTPError as e:
+        code = e.code
+        loc = e.headers.get("Location")
+        if loc:
+            return urllib.parse.urljoin(probe_url, loc)
+        try:
+            body = _decode(e.read() or b"")
+        except Exception:
+            body = ""
+    except Exception as e:
+        log.debug("抓取拦截页失败：%s", e)
+        return None
+
+    target = extract_redirect(body, probe_url)
+    if target:
+        log.debug("拦截页跳转目标：%s", target[:160])
+        try:
+            r2 = http_get(target, timeout=timeout, follow=True)
+            return r2.geturl()
+        except Exception:
+            return target
+
+    # 兜底：正文本身可能就是登录页
+    if "queryString" in body:
+        log.debug("拦截页正文疑似登录页本身（%d 字节）", len(body))
+        return probe_url
+
+    # 都解析不出来，把现场存下来供排查
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, "last_intercept.html"), "w", encoding="utf-8") as f:
+            f.write(body)
+        log.warning("拦截页无法解析（%d 字节，HTTP %d），已存到 logs\\last_intercept.html",
+                    len(body), code)
+    except Exception:
+        pass
+    return None
+
+
 # --------------------------------------------------------------------------
 # ePortal 登录（RSA 加密密码）
 # --------------------------------------------------------------------------
@@ -454,6 +543,16 @@ def authenticate_once(cfg: dict, dry_run=False) -> bool:
     if cfg.get("ssid") and not portal:
         try_connect_wifi(cfg["ssid"])
         online, portal, detail = check_online()
+
+    # 网关直接回内容时，portal 只是探测地址，需要从拦截页里解析真正的入口
+    if portal and _is_probe_url(portal):
+        resolved = resolve_portal(portal)
+        if resolved:
+            log.info("从拦截页解析出认证入口：%s", resolved[:140])
+            portal = resolved
+        else:
+            log.warning("拦截页里没找到跳转地址，改用默认入口")
+            portal = None
 
     if not portal:
         portal = cfg.get("portal_url") or ("https://%s/eportal/index.jsp" % cfg.get("portal_host", ""))
@@ -641,13 +740,18 @@ def cmd_install(_args):
         f.write(vbs)
     print("已安装开机自启：%s" % vbs_path)
 
-    if read_pid():
-        print("后台进程已在运行，无需重复启动")
-    else:
-        DETACHED = 0x00000008 | 0x08000000
-        subprocess.Popen([pyw, script, "--daemon"], cwd=BASE_DIR,
-                         creationflags=DETACHED, close_fds=True)
-        print("已启动后台进程，日志：%s" % LOG_PATH)
+    old = read_pid()
+    if old:
+        print("重启后台进程（结束旧进程 PID=%d）" % old)
+        kill_pid(old)
+        time.sleep(1.5)
+
+    DETACHED = 0x00000008 | 0x08000000
+    subprocess.Popen([pyw, script, "--daemon"], cwd=BASE_DIR,
+                     creationflags=DETACHED, close_fds=True)
+    time.sleep(2.5)
+    print("已启动后台进程，PID=%s" % read_pid())
+    print("日志：%s" % LOG_PATH)
     return 0
 
 

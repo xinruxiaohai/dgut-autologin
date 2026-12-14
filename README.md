@@ -140,6 +140,8 @@ python dgut_autologin.py --status
 | 双击 bat 闪一下就没了 | 没装 Python，或 Python 没加进 PATH。命令行跑 `python --version` 确认 |
 | 后台进程起不来 | 看 `logs\autologin.log`；`--status` 里「后台进程」应显示运行中 |
 | 开机没自动连 | 检查启动文件夹里有没有 `DGUT-AutoLogin.vbs`；没有就重跑 `3-install.bat` |
+| 提示「拦截页无法解析」 | 网关返回的跳转页格式不认识。现场已存到 `logs\last_intercept.html`，可以据此排查 |
+| 改了脚本不生效 | 守护进程跑的是内存里的旧代码。重跑 `3-install.bat`，它会结束旧进程并重启 |
 
 ---
 
