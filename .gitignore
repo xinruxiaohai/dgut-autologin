@@ -1,0 +1,9 @@
+# 个人配置与运行时产物，不要提交
+config.json
+config.json.tmp
+daemon.pid
+logs/
+__pycache__/
+*.pyc
+dist/
+*.zip
