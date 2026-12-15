@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -70,6 +71,16 @@ PROBES = [
     "http://edge-http.microsoft.com/captiveportal/generate_204",
     "http://www.gstatic.com/generate_204",
 ]
+
+# 离线时网关可能连 DNS 都屏蔽（日志里的 getaddrinfo failed），域名探针根本发不出去。
+# 这几个探针直接打 IP，不依赖 DNS；未认证时网关会劫持 HTTP 并返回跳转存根。
+IP_PROBES = [
+    "http://1.1.1.1/",
+    "http://223.5.5.5/",
+]
+
+# 门户域名 -> IP 缓存，离线解析不了域名时用它兜底
+PORTAL_IP_CACHE = os.path.join(BASE_DIR, "portal_ip.json")
 
 log = logging.getLogger(APP_NAME)
 
@@ -222,27 +233,105 @@ _OPENER_FOLLOW = _build_opener(True)
 _OPENER_NO_FOLLOW = _build_opener(False)
 
 
+def _load_ip_cache():
+    try:
+        with open(PORTAL_IP_CACHE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def remember_portal_ip(host):
+    """在线时把门户域名解析结果缓存下来，离线 DNS 挂了也能直连。"""
+    if not host:
+        return None
+    try:
+        ip = socket.gethostbyname(host)
+    except Exception:
+        return None
+    if not ip:
+        return None
+    cache = _load_ip_cache()
+    if cache.get(host) != ip:
+        cache[host] = ip
+        try:
+            with open(PORTAL_IP_CACHE, "w", encoding="utf-8") as f:
+                json.dump(cache, f)
+        except Exception:
+            pass
+    return ip
+
+
+def _cached_ip(host):
+    return _load_ip_cache().get(host or "")
+
+
+def _ip_fallback(url):
+    """把 URL 里的域名换成缓存 IP，返回 (新URL, 原Host头)"""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    ip = _cached_ip(host)
+    if not ip or ip == host:
+        return None, None
+    netloc = ip + ((":%d" % parts.port) if parts.port else "")
+    new_url = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return new_url, host
+
+
+def _is_dns_error(err):
+    if isinstance(err, socket.gaierror):
+        return True
+    if isinstance(err, urllib.error.URLError) and isinstance(getattr(err, "reason", None), socket.gaierror):
+        return True
+    return False
+
+
+def _open_with_fallback(make_req, url, opener, timeout):
+    try:
+        return opener.open(make_req(url), timeout=timeout)
+    except Exception as e:
+        if not _is_dns_error(e):
+            raise
+        new_url, host = _ip_fallback(url)
+        if not new_url:
+            raise
+        log.debug("DNS 解析失败，改用缓存 IP 访问：%s（Host: %s）", new_url[:90], host)
+        return opener.open(make_req(new_url, host), timeout=timeout)
+
+
 def http_get(url, timeout=8, follow=True, referer=None):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
-    if referer:
-        req.add_header("Referer", referer)
     opener = _OPENER_FOLLOW if follow else _OPENER_NO_FOLLOW
-    return opener.open(req, timeout=timeout)
+
+    def make(u, host_header=None):
+        req = urllib.request.Request(u, headers={"User-Agent": UA, "Accept": "*/*"})
+        if host_header:
+            req.add_header("Host", host_header)
+        if referer:
+            req.add_header("Referer", referer)
+        return req
+
+    return _open_with_fallback(make, url, opener, timeout)
 
 
 def http_post(url, body: str, timeout=12, referer=None, host=None):
     """body 为已拼好的原始字符串，与浏览器 JS 的行为完全一致（不做二次编码）。"""
     data = body.encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={
-        "User-Agent": UA,
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-        "Accept": "*/*",
-    })
-    if host:
-        req.add_header("Origin", "https://" + host)
-    if referer:
-        req.add_header("Referer", referer)
-    return _OPENER_FOLLOW.open(req, timeout=timeout)
+
+    def make(u, host_header=None):
+        req = urllib.request.Request(u, data=data, headers={
+            "User-Agent": UA,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept": "*/*",
+        })
+        if host_header:
+            req.add_header("Host", host_header)
+        if host:
+            req.add_header("Origin", "https://" + host)
+        if referer:
+            req.add_header("Referer", referer)
+        return req
+
+    return _open_with_fallback(make, url, _OPENER_FOLLOW, timeout)
 
 
 def _decode(raw: bytes) -> str:
@@ -286,6 +375,30 @@ def check_online(timeout=6):
         except Exception as e:
             last_err = str(e)
             continue
+
+    # 域名探针全挂：很可能是未认证时 DNS 被网关屏蔽了，改用不依赖 DNS 的 IP 探针
+    for url in IP_PROBES:
+        try:
+            resp = http_get(url, timeout=timeout, follow=False)
+            code = resp.status
+            body = resp.read(4096)
+            resp.close()
+            # 正常联网时这两个 IP 会返回 404（走 HTTPError 分支），
+            # 收到 200 + 正文 基本只可能是网关劫持回来的拦截页
+            if code == 200 and body:
+                return False, url, "%s -> 200 网关拦截页（%d 字节）" % (url, len(body))
+            if code == 200:
+                return True, None, "%s -> 200（空响应，判定在线）" % url
+            return False, None, "%s -> %d" % (url, code)
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location")
+            if 300 <= e.code < 400 and loc:
+                return False, urllib.parse.urljoin(url, loc), "%s -> %d 跳转" % (url, e.code)
+            # 能收到真实 HTTP 错误码（404/403 等）说明外网是通的，不是被劫持
+            return True, None, "%s -> HTTP %d（真实响应，判定在线）" % (url, e.code)
+        except Exception as e:
+            last_err = str(e)
+            continue
     return False, None, "全部探测失败：%s" % last_err
 
 
@@ -303,7 +416,7 @@ _ABS_PORTAL_PATTERNS = [
     r'(https?://[^\s"\'<>]*?wlanuserip=[^\s"\'<>]*)',
 ]
 
-PROBE_HOSTS = {urllib.parse.urlsplit(u).netloc for u in PROBES}
+PROBE_HOSTS = {urllib.parse.urlsplit(u).netloc for u in (PROBES + IP_PROBES)}
 
 
 def _is_probe_url(url):
@@ -696,6 +809,7 @@ def cmd_daemon(args):
                 if time.time() - last_beat >= 600:
                     log.info("在线，持续监控中（PID %d）", os.getpid())
                     last_beat = time.time()
+                    remember_portal_ip(cfg.get("portal_host") or "login.dgut.edu.cn")
                 time.sleep(max(10, int(cfg.get("interval", 30))))
                 continue
             if authenticate_once(cfg):
