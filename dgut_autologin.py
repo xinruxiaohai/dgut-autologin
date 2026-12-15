@@ -797,6 +797,7 @@ def cmd_daemon(args):
 
     cfg = load_config()
     log.info("后台守护启动，间隔 %s 秒，账号 %s", cfg.get("interval"), cfg.get("account"))
+    remember_portal_ip(cfg.get("portal_host") or "login.dgut.edu.cn")
     fails = 0
     last_beat = time.time()
     while True:
