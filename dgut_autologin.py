@@ -82,6 +82,10 @@ IP_PROBES = [
 # 门户域名 -> IP 缓存，离线解析不了域名时用它兜底
 PORTAL_IP_CACHE = os.path.join(BASE_DIR, "portal_ip.json")
 
+# 上次成功登录用过的 queryString。同一 IP/MAC 下它是稳定的（实测隔天仍可用），
+# 抓不到拦截页时可以拿它兜底。
+PORTAL_QS_CACHE = os.path.join(BASE_DIR, "portal_qs.json")
+
 log = logging.getLogger(APP_NAME)
 
 
@@ -266,6 +270,33 @@ def _cached_ip(host):
     return _load_ip_cache().get(host or "")
 
 
+def load_cached_qs():
+    try:
+        with open(PORTAL_QS_CACHE, "r", encoding="utf-8") as f:
+            qs = json.load(f).get("queryString", "")
+        return qs if "wlanuserip=" in qs else ""
+    except Exception:
+        return ""
+
+
+def clear_cached_qs():
+    try:
+        os.remove(PORTAL_QS_CACHE)
+        log.debug("已清除失效的缓存会话参数")
+    except Exception:
+        pass
+
+
+def save_cached_qs(qs):
+    if not qs or "wlanuserip=" not in qs:
+        return
+    try:
+        with open(PORTAL_QS_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"queryString": qs, "ts": time.time()}, f)
+    except Exception:
+        pass
+
+
 def _ip_fallback(url):
     """把 URL 里的域名换成缓存 IP，返回 (新URL, 原Host头)"""
     parts = urllib.parse.urlsplit(url)
@@ -409,6 +440,8 @@ _REDIRECT_PATTERNS = [
     r'location\.(?:replace|assign)\s*\(\s*["\']([^"\']+)["\']',
     r'<frame[^>]+src\s*=\s*["\']([^"\']+)["\']',
     r'<iframe[^>]+src\s*=\s*["\']([^"\']+)["\']',
+    r'window\.open\s*\(\s*["\']([^"\']+)["\']',
+    r'document\.URL\s*=\s*["\']([^"\']+)["\']',
 ]
 
 _ABS_PORTAL_PATTERNS = [
@@ -441,7 +474,7 @@ def extract_redirect(body, base_url):
     return None
 
 
-def resolve_portal(probe_url, timeout=8):
+def resolve_portal(probe_url, timeout=8, portal_host="login.dgut.edu.cn"):
     """
     有些网关不用 302，而是直接在探测地址上返回一个跳转存根
     （JS / meta refresh / frameset）。这里把真正的认证页地址解析出来。
@@ -466,6 +499,11 @@ def resolve_portal(probe_url, timeout=8):
 
     target = extract_redirect(body, probe_url)
     if target:
+        # 相对路径会被解析到探测域名上，纠正回真正的门户域名
+        if _is_probe_url(target):
+            parts = urllib.parse.urlsplit(target)
+            target = urllib.parse.urlunsplit(
+                (parts.scheme or "https", portal_host, parts.path, parts.query, parts.fragment))
         log.debug("拦截页跳转目标：%s", target[:160])
         try:
             r2 = http_get(target, timeout=timeout, follow=True)
@@ -554,6 +592,7 @@ def do_login(cfg: dict, portal_url: str, dry_run=False):
     query_string = parse_query_string(html, final_url or portal_url)
     if not query_string:
         return False, "未能解析出 queryString（网关参数抓取失败）"
+    save_cached_qs(query_string)
 
     base = _portal_dir(final_url or portal_url)
     host = urllib.parse.urlsplit(base).netloc
@@ -616,6 +655,9 @@ def do_login(cfg: dict, portal_url: str, dry_run=False):
         return True, "认证成功"
     if "已在线" in message or "已经在线" in message or "重复" in message:
         return True, "已在线（无需重复认证）"
+    # 参数失效（换了 IP / 会话过期）时把缓存丢掉，下次重新抓拦截页
+    if "未注册" in message or "参数" in message:
+        clear_cached_qs()
     return False, "认证失败：%s" % (message or text[:200])
 
 
@@ -659,7 +701,7 @@ def authenticate_once(cfg: dict, dry_run=False) -> bool:
 
     # 网关直接回内容时，portal 只是探测地址，需要从拦截页里解析真正的入口
     if portal and _is_probe_url(portal):
-        resolved = resolve_portal(portal)
+        resolved = resolve_portal(portal, portal_host=cfg.get("portal_host") or "login.dgut.edu.cn")
         if resolved:
             log.info("从拦截页解析出认证入口：%s", resolved[:140])
             portal = resolved
@@ -670,6 +712,13 @@ def authenticate_once(cfg: dict, dry_run=False) -> bool:
     if not portal:
         portal = cfg.get("portal_url") or ("https://%s/eportal/index.jsp" % cfg.get("portal_host", ""))
         log.debug("未捕获跳转地址，使用默认入口：%s", portal)
+
+    # 兜底：地址里没有会话参数时，用上次成功登录留下的 queryString
+    if "wlanuserip=" not in portal:
+        cached_qs = load_cached_qs()
+        if cached_qs:
+            portal = portal + ("&" if "?" in portal else "?") + cached_qs
+            log.info("登录地址缺少会话参数，改用上次缓存的参数")
 
     ok, msg = do_login(cfg, portal, dry_run=dry_run)
     if dry_run:
