@@ -703,7 +703,7 @@ def cmd_daemon(args):
                 time.sleep(max(10, int(cfg.get("interval", 30))))
             else:
                 fails += 1
-                backoff = min(300, 10 * (2 ** min(fails, 5)))
+                backoff = min(60, 10 * (2 ** min(fails, 5)))
                 log.info("第 %d 次失败，%d 秒后重试", fails, backoff)
                 time.sleep(backoff)
         except KeyboardInterrupt:
