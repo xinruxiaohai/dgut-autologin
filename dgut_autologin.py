@@ -72,6 +72,18 @@ PROBES = [
     "http://www.gstatic.com/generate_204",
 ]
 
+# HTTPS 探测：网关没有公网证书，无法伪造 204，用它做"是否在线"的最终判据。
+# 之前用 HTTP 404/403 推断在线会被网关拦截页骗过去。
+HTTPS_PROBES = [
+    "https://connect.rom.miui.com/generate_204",
+    "https://www.gstatic.com/generate_204",
+]
+
+_STRICT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+)
+
 # 离线时网关可能连 DNS 都屏蔽（日志里的 getaddrinfo failed），域名探针根本发不出去。
 # 这几个探针直接打 IP，不依赖 DNS；未认证时网关会劫持 HTTP 并返回跳转存根。
 IP_PROBES = [
@@ -383,54 +395,45 @@ def _enc2(value: str) -> str:
 # 在线检测 / 抓取认证页地址
 # --------------------------------------------------------------------------
 def check_online(timeout=6):
-    """返回 (是否在线, 认证页URL或None, 说明)"""
-    last_err = None
-    for url in PROBES:
+    """返回 (是否在线, 认证页URL或None, 说明)
+
+    在线判定只认 HTTPS 204：网关没有公网证书，无法伪造。
+    HTTP 探针仅用于抓门户地址，不再用 404/403 推断在线。
+    """
+    for url in HTTPS_PROBES:
         try:
-            resp = http_get(url, timeout=timeout, follow=False)
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            resp = _STRICT_OPENER.open(req, timeout=min(timeout, 5))
             code = resp.status
             body = resp.read(2048)
             resp.close()
             if code == 204 or (code == 200 and not body):
-                return True, None, "%s -> %d" % (url, code)
-            if code == 200:
-                return False, url, "%s -> 200 但有内容（疑似门户直出）" % url
-            return False, None, "%s -> %d" % (url, code)
-        except urllib.error.HTTPError as e:
-            loc = e.headers.get("Location")
-            if 300 <= e.code < 400 and loc:
-                return False, urllib.parse.urljoin(url, loc), "%s -> %d 跳转" % (url, e.code)
-            if e.code == 204:
-                return True, None, "%s -> 204" % url
-            last_err = "HTTP %d" % e.code
-        except Exception as e:
-            last_err = str(e)
+                return True, None, "%s -> %d（HTTPS）" % (url, code)
+        except Exception:
             continue
 
-    # 域名探针全挂：很可能是未认证时 DNS 被网关屏蔽了，改用不依赖 DNS 的 IP 探针
-    for url in IP_PROBES:
+    # HTTPS 不通 = 离线。下面只负责找认证入口
+    last_err = None
+    for url in (PROBES + IP_PROBES):
         try:
             resp = http_get(url, timeout=timeout, follow=False)
             code = resp.status
             body = resp.read(4096)
             resp.close()
-            # 正常联网时这两个 IP 会返回 404（走 HTTPError 分支），
-            # 收到 200 + 正文 基本只可能是网关劫持回来的拦截页
             if code == 200 and body:
-                return False, url, "%s -> 200 网关拦截页（%d 字节）" % (url, len(body))
+                return False, url, "%s -> 200 拦截页（%d 字节）" % (url, len(body))
             if code == 200:
-                return True, None, "%s -> 200（空响应，判定在线）" % url
+                return False, None, "%s -> 200 空响应" % url
             return False, None, "%s -> %d" % (url, code)
         except urllib.error.HTTPError as e:
             loc = e.headers.get("Location")
             if 300 <= e.code < 400 and loc:
                 return False, urllib.parse.urljoin(url, loc), "%s -> %d 跳转" % (url, e.code)
-            # 能收到真实 HTTP 错误码（404/403 等）说明外网是通的，不是被劫持
-            return True, None, "%s -> HTTP %d（真实响应，判定在线）" % (url, e.code)
+            last_err = "HTTP %d" % e.code
         except Exception as e:
             last_err = str(e)
             continue
-    return False, None, "全部探测失败：%s" % last_err
+    return False, None, "离线，未抓到门户：%s" % last_err
 
 
 # 网关拦截页里可能出现的跳转写法，按优先级排列
@@ -952,6 +955,17 @@ def cmd_ensure_daemon(_args):
     """看门狗专用：守护进程不在就拉起来，在就什么都不做。"""
     if read_pid():
         return 0
+    # PID 文件可能过期（守护进程还活着但文件被写坏），用互斥体再确认一次
+    global _MUTEX
+    _MUTEX = _kernel32.CreateMutexW(None, False, "Local\\" + APP_NAME)
+    if ctypes.get_last_error() == 183:
+        log.info("守护进程仍在运行（互斥体存在），本次不拉起")
+        _kernel32.CloseHandle(_MUTEX)
+        _MUTEX = None
+        return 0
+    _kernel32.CloseHandle(_MUTEX)
+    _MUTEX = None
+
     pyw = _pythonw()
     script = os.path.abspath(__file__)
     DETACHED = 0x00000008 | 0x08000000
