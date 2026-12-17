@@ -699,6 +699,20 @@ def authenticate_once(cfg: dict, dry_run=False) -> bool:
         try_connect_wifi(cfg["ssid"])
         online, portal, detail = check_online()
 
+    # 优先使用配置里已验证过的登录页地址：认证参数绑 IP/MAC，
+    # 只要没换网就一直有效，完全绕开网关跳转解析（GitHub 上成熟项目的通行做法）
+    saved = (cfg.get("portal_url") or "").strip()
+    if saved and "wlanuserip=" in saved:
+        log.info("优先使用已保存的认证入口：%s", saved[:120])
+        ok, msg = do_login(cfg, saved, dry_run=dry_run)
+        if dry_run:
+            log.info("[DRY-RUN] %s", msg)
+            return ok
+        if ok and wait_online(20):
+            log.info("✅ %s，网络已恢复", msg)
+            return True
+        log.warning("已保存的入口失败（%s），改用现场探测", msg)
+
     # 网关直接回内容时，portal 只是探测地址，需要从拦截页里解析真正的入口
     if portal and _is_probe_url(portal):
         resolved = resolve_portal(portal, portal_host=cfg.get("portal_host") or "login.dgut.edu.cn")
@@ -934,11 +948,26 @@ def cmd_uninstall(_args):
     return 0
 
 
+def cmd_ensure_daemon(_args):
+    """看门狗专用：守护进程不在就拉起来，在就什么都不做。"""
+    if read_pid():
+        return 0
+    pyw = _pythonw()
+    script = os.path.abspath(__file__)
+    DETACHED = 0x00000008 | 0x08000000
+    subprocess.Popen([pyw, script, "--daemon"], cwd=BASE_DIR,
+                     creationflags=DETACHED, close_fds=True)
+    time.sleep(2.5)
+    log.info("看门狗拉起守护进程，PID=%s", read_pid())
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="莞工校园网自动认证（Dr.COM ePortal）")
     ap.add_argument("--setup", action="store_true", help="首次配置账号密码")
     ap.add_argument("--once", action="store_true", help="认证一次后退出")
     ap.add_argument("--daemon", action="store_true", help="后台常驻守护")
+    ap.add_argument("--ensure-daemon", action="store_true", help="看门狗：守护进程不在则拉起")
     ap.add_argument("--status", action="store_true", help="查看状态")
     ap.add_argument("--probe", action="store_true", help="探测网络与认证页")
     ap.add_argument("--install", action="store_true", help="安装开机自启")
@@ -959,6 +988,8 @@ def main():
         return cmd_once(args)
     if args.daemon:
         return cmd_daemon(args)
+    if args.ensure_daemon:
+        return cmd_ensure_daemon(args)
     if args.install:
         return cmd_install(args)
     if args.uninstall:

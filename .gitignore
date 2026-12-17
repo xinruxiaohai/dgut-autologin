@@ -3,6 +3,8 @@ config.json
 config.json.tmp
 daemon.pid
 logs/
+portal_qs.json
+portal_ip.json
 __pycache__/
 *.pyc
 dist/
